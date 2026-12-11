@@ -7,6 +7,8 @@ board is None. The connection error has to reach the caller.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import subprocess
 import sys
 import threading
@@ -150,6 +152,28 @@ def test_timed_out_worker_is_stopped_and_the_next_script_can_run(worker_offline)
     assert sandbox.run_script("result = 2") == {"ok": True, "stdout": "", "result": "2"}
 
 
+def _call_script_tool(timeout=30):
+    from kicad_mcp.server import mcp
+
+    response = asyncio.run(mcp.call_tool("run_kicad_script", {"code": "pass", "timeout": timeout}))
+    assert not response.is_error
+    return json.loads(response.content[0].text)
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_tool_returns_immediate_timeout_without_starting_a_worker(monkeypatch, timeout):
+    def unexpected(*args, **kwargs):
+        pytest.fail("The worker started with an expired deadline.")
+
+    monkeypatch.setattr(sandbox, "_run_worker", unexpected)
+    result = _call_script_tool(timeout)
+    assert result["ok"] is False
+    assert result["timed_out"] is True
+    assert result["timeout_seconds"] == timeout
+    assert result["stdout"] == ""
+    assert result["message"] and result["remedy"]
+
+
 def test_worker_has_its_own_deadline(tmp_path, worker_offline):
     (tmp_path / "script.py").write_text("import time; time.sleep(30)", encoding="utf-8")
     result = subprocess.run(
@@ -180,14 +204,20 @@ def test_script_stays_busy_until_worker_exit_and_commit_cleanup(monkeypatch):
     monkeypatch.setattr(sandbox.subprocess, "run", run)
     monkeypatch.setattr(sandbox, "_drop_interrupted_commit", cleanup)
 
+    def assert_busy():
+        response = _call_script_tool()
+        assert response["ok"] is False
+        assert response["error"] == "ScriptBusy"
+        assert response["message"] and response["remedy"]
+
     with ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(sandbox.run_script, "pass", timeout=1)
         try:
             assert running.wait(5)
-            assert sandbox.run_script("pass")["error"] == "ScriptBusy"
+            assert_busy()
             stop.set()
             assert cleaning.wait(5)
-            assert sandbox.run_script("pass")["error"] == "ScriptBusy"
+            assert_busy()
         finally:
             stop.set()
             finish.set()

@@ -2542,9 +2542,10 @@ def run_kicad_script(code: str, timeout: int = 30) -> dict:
     `connection_error` (why they are None, else None), `kipy`, `pcbnew`, and
     `sexpr` for KiCad file parsing.
     Print output is captured; assign to `result` to return a value. Only one
-    script runs at a time. Set a positive timeout in seconds. It includes
-    worker startup and stops the worker process when it expires. Changes
-    already committed and programs launched by the script can outlive it.
+    script runs at a time. The timeout in seconds includes worker startup
+    and stops the worker when it expires. A nonpositive timeout expires
+    before startup. Committed edits and programs launched by the script
+    can outlive the worker.
 
     Group live edits into one undo step with `with board_commit("message"):` --
     it pushes on success and drops the commit if the block raises. In kipy

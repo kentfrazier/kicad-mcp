@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .errors import NotConnectedError, ToolInputError
+from .errors import NotConnectedError
 from .session import SESSION, Session
 
 _SCRIPT_LOCK = threading.Lock()
@@ -125,8 +125,6 @@ def _connection_report(exc: Exception) -> dict:
 
 def run_script(code: str, timeout: int = 30) -> dict:
     """Start one worker, enforce its deadline, and finish cleanup before the next call."""
-    if timeout <= 0:
-        raise ToolInputError("The script timeout must be positive.")
     if not _SCRIPT_LOCK.acquire(blocking=False):
         return {
             "ok": False,
@@ -135,10 +133,23 @@ def run_script(code: str, timeout: int = 30) -> dict:
             "remedy": "Retry when the other script call returns.",
         }
     try:
+        if timeout <= 0:
+            return _timeout_result(timeout, "The script deadline expired before the worker started.")
         return _run_worker(code, timeout)
     finally:
         # A second script needs to wait until the first worker's KiCad commit is closed.
         _SCRIPT_LOCK.release()
+
+
+def _timeout_result(timeout: int, message: str) -> dict:
+    return {
+        "ok": False,
+        "timed_out": True,
+        "timeout_seconds": timeout,
+        "stdout": "",
+        "message": message,
+        "remedy": "Raise the timeout or split the script into smaller steps.",
+    }
 
 
 def _worker_python() -> tuple[str, dict[str, str] | None]:
@@ -181,13 +192,7 @@ def _run_worker(code: str, timeout: int) -> dict:
                     timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
         except subprocess.TimeoutExpired:
-            result = {
-                "ok": False,
-                "timed_out": True,
-                "timeout_seconds": timeout,
-                "message": f"Stopped the script worker after {timeout}s.",
-                "remedy": "Raise the timeout or split the script into smaller steps.",
-            }
+            result = _timeout_result(timeout, f"Stopped the script worker after {timeout}s.")
         else:
             if proc.returncode == 0 and result_file.is_file():
                 result = json.loads(result_file.read_text(encoding="utf-8"))
