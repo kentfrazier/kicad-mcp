@@ -20,11 +20,14 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from . import freshness  # first: its snapshot of src/ is the code this process loads
@@ -288,6 +291,10 @@ def list_footprints(reference: str | None = None, value: str | None = None,
                     limit: int = 200, path: str | None = None) -> dict:
     """List footprints on a board. Filter with glob patterns on reference (e.g. 'R*') or value (e.g. '10k'). Positions are millimetres."""
     rows = pcb_file.footprints(path) if path else pcb_live.footprints(SESSION.board())
+    return _filter_footprints(rows, reference, value, limit)
+
+
+def _filter_footprints(rows: list[dict], reference: str | None, value: str | None, limit: int) -> dict:
     items = [r for r in rows if _match(r["reference"], reference) and _match(r["value"], value)]
     items.sort(key=lambda d: d["reference"])
     return _cap(items, limit)
@@ -318,6 +325,10 @@ def get_footprint(reference: str, include_shapes: bool = False,
 def list_nets(name: str | None = None, limit: int = 300, path: str | None = None) -> dict:
     """List nets on a board, optionally filtered by a glob pattern on the net name."""
     rows = pcb_file.nets(path) if path else pcb_live.nets(SESSION.board())
+    return _filter_nets(rows, name, limit)
+
+
+def _filter_nets(rows: list[dict], name: str | None, limit: int) -> dict:
     items = [r for r in rows if _match(r["name"], name)]
     items.sort(key=lambda d: d["name"])
     return _cap(items, limit)
@@ -2213,25 +2224,29 @@ def place_footprints(board: str, placements: list[dict], drag_tracks: bool = Fal
     """
     live = _live_for(board)
     if live is not None:
-        for i, spec in enumerate(placements):
-            if "reference" not in spec:
-                raise ToolInputError(f"Placement {i + 1} has no reference.",
-                                     remedy='Each needs "reference" and any of "x"/"y", "angle", "side".')
-            if ("x" in spec) != ("y" in spec):
-                raise ToolInputError(f"{spec['reference']}: x and y go together.",
-                                     remedy="Pass both, or neither to keep the position.")
-            if spec.get("side") not in (None, "front", "back"):
-                raise ToolInputError(f"{spec['reference']}: side is {spec['side']!r}.",
-                                     remedy='Use "front" or "back".')
-        try:
-            rows, dragged = pcb_live.place(live, placements, drag_tracks)
-        except ValueError as exc:
-            raise ToolInputError(str(exc), remedy="Call list_footprints for the references it has.") from exc
-        out = {"board": board, "live": True, "placed": rows}
-        if drag_tracks:
-            out["tracks_dragged"] = dragged
-        return out
+        return _place_live(live, board, placements, drag_tracks)
     return board_edit.place_footprints(board, placements, drag_tracks)
+
+
+def _place_live(live, board: str, placements: list[dict], drag_tracks: bool) -> dict:
+    for i, spec in enumerate(placements):
+        if "reference" not in spec:
+            raise ToolInputError(f"Placement {i + 1} has no reference.",
+                                 remedy='Each needs "reference" and any of "x"/"y", "angle", "side".')
+        if ("x" in spec) != ("y" in spec):
+            raise ToolInputError(f"{spec['reference']}: x and y go together.",
+                                 remedy="Pass both, or neither to keep the position.")
+        if spec.get("side") not in (None, "front", "back"):
+            raise ToolInputError(f"{spec['reference']}: side is {spec['side']!r}.",
+                                 remedy='Use "front" or "back".')
+    try:
+        rows, dragged = pcb_live.place(live, placements, drag_tracks)
+    except ValueError as exc:
+        raise ToolInputError(str(exc), remedy="Call list_footprints for the references it has.") from exc
+    out = {"board": board, "live": True, "placed": rows}
+    if drag_tracks:
+        out["tracks_dragged"] = dragged
+    return out
 
 
 @mcp.tool(annotations=ADD)
@@ -2780,6 +2795,93 @@ def cost_bom_prompt(schematic: str, boards: int = 10) -> str:
     )
 
 
+class _ProjectPlacementServer(MCPServer):
+    async def call_tool(self, name: str, arguments: dict[str, Any], context=None):
+        # The SDK drops unknown arguments, including a full-server client's
+        # `path` selector. Refuse them before a call can act on the open PCB.
+        if arguments:
+            for tool in await self.list_tools():
+                if tool.name == name:
+                    extra = arguments.keys() - tool.input_schema["properties"]
+                    if extra:
+                        raise ToolError(f"Unexpected arguments to {name}: {', '.join(sorted(extra))}.")
+                    break
+        return await super().call_tool(name, arguments, context)
+
+
+def project_placement_server(root: Path) -> MCPServer:
+    """Build the placement-only toolset for a resolved project directory."""
+    server = _ProjectPlacementServer(
+        name="kicad-live-placement", version=mcp.version,
+        instructions=("Inspect the open PCB and place footprints in KiCad. Pass the board path "
+                      "returned by get_board_summary to place_footprints. Save edits in KiCad."),
+    )
+    ipc_lock = threading.Lock()
+
+    @contextmanager
+    def open_board():
+        # A kipy client shares one request socket across calls. Keep each check
+        # and operation together, including the entire placement commit.
+        with ipc_lock:
+            live = SESSION.board()
+            where = pcb_live.file_path(live)
+            try:
+                path = Path(where or "")
+                saved = path.resolve(strict=True) if path.is_absolute() else None
+                if saved is not None and not saved.is_file():
+                    saved = None
+            except (OSError, RuntimeError, ValueError):
+                saved = None
+            if saved is None or saved.suffix.lower() != ".kicad_pcb":
+                raise ToolInputError("Cannot identify the open PCB as a saved board.",
+                                     remedy="Open a saved .kicad_pcb inside the configured project.")
+            if not saved.is_relative_to(root):
+                raise ToolInputError("The open PCB is outside the configured project.",
+                                     remedy="Open a saved .kicad_pcb inside the configured project.")
+            yield live, str(saved)
+
+    @server.tool(annotations=READ)
+    @tool_result
+    def get_board_summary() -> dict:
+        """Read the open PCB's path, copper-layer count and item counts."""
+        with open_board() as (live, target):
+            return {**pcb_live.summary(live), "board": target}
+
+    @server.tool(annotations=READ)
+    @tool_result
+    def list_footprints(reference: str | None = None, value: str | None = None, limit: int = 200) -> dict:
+        """List footprints on the open PCB, filtered by reference or value glob. Positions are millimetres."""
+        with open_board() as (live, target):
+            rows = _filter_footprints(pcb_live.footprints(live), reference, value, limit)
+            return {**rows, "board": target}
+
+    @server.tool(annotations=READ)
+    @tool_result
+    def list_nets(name: str | None = None, limit: int = 300) -> dict:
+        """List nets on the open PCB, optionally filtered by a name glob."""
+        with open_board() as (live, target):
+            return {**_filter_nets(pcb_live.nets(live), name, limit), "board": target}
+
+    @server.tool(annotations=EDIT)
+    @tool_result
+    def place_footprints(board: str, placements: list[dict], drag_tracks: bool = False) -> dict:
+        """Move, turn or flip footprints on the open PCB in one undo step.
+
+        Pass the exact board path from the board summary. Each placement needs
+        a reference and x/y in millimetres, a counter-clockwise angle in degrees,
+        or a front/back side. Existing tracks stay put. Save in KiCad.
+        """
+        if drag_tracks:
+            raise ToolInputError("Live placement-only mode requires drag_tracks=False.")
+        with open_board() as (live, target):
+            if board != target:
+                raise ToolInputError("The requested board does not match the open PCB.",
+                                     remedy="Read the board summary and confirm the intended board.")
+            return _place_live(live, target, placements, drag_tracks=False)
+
+    return server
+
+
 def apply_access(transport: str, roots: list[str] | None = None, allow_script: bool | None = None) -> None:
     """Fix what clients may reach before serving: path roots, and whether run_kicad_script is offered."""
     policy = access.configure(transport, roots, allow_script)
@@ -2795,7 +2897,8 @@ def main() -> None:
     from . import transport  # noqa: PLC0415
     opts = transport.parse(sys.argv[1:])
     apply_access(opts.transport, opts.roots, opts.allow_script)
-    transport.serve(mcp, opts)
+    server = project_placement_server(access.POLICY.roots[0]) if opts.live_placement_only else mcp
+    transport.serve(server, opts)
     # After a pcbnew plot the interpreter never finishes exiting (KiCad 10.0.8,
     # native threads left behind), which leaves orphan server processes.
     sys.stdout.flush()

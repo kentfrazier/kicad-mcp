@@ -137,6 +137,23 @@ Every tool carries MCP annotations (read-only, destructive, idempotent, open
 world), so clients that honour them can run lookups without asking and ask
 before a tool changes or removes what a design already has.
 
+#### Live PCB placement in one project
+
+Add `--live-placement-only --root /path/to/project` to the server arguments to
+offer just `get_board_summary`, `list_footprints`, `list_nets`, and
+`place_footprints`. Use one existing directory as the root, via `--root` or
+`KICAD_MCP_ROOTS`. Scripting cannot be enabled in this mode.
+
+Each call checks that KiCad reports a saved PCB under that directory, resolving
+symlinks. The agent passes the absolute `board` path from `get_board_summary`
+to `place_footprints`. Placement is one live undo step. Tracks stay put, and
+the tool never edits a saved board file directly. Save changes in KiCad.
+
+Use a dedicated PCB editor and let calls finish before switching boards.
+KiCad 10.0.8 validates subsequent IPC requests by filename. Once you open a
+different PCB inside the root, the agent can read its summary and continue
+without restarting the server.
+
 ## Tools
 
 | Area | Tools |
