@@ -1,4 +1,4 @@
-"""The escape hatch: run Python against the KiCad API in-process.
+"""The escape hatch: run trusted Python against the KiCad API in a worker process.
 
 This exists so the server has complete API coverage from day one. Curated tools
 cover the common paths; anything else is a script. It also means new curated
@@ -12,19 +12,27 @@ oversight. Run the server only against KiCad instances and files you trust.
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import gc
 import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import threading
 import traceback
-from typing import Any
+from pathlib import Path
+from typing import Any, TextIO
+from uuid import uuid4
 
-from .errors import NotConnectedError
-from .session import SESSION
+from .errors import NotConnectedError, ToolInputError
+from .session import SESSION, Session
 
-_SCRIPT_CAPTURE_LOCK = threading.Lock()
+_SCRIPT_LOCK = threading.Lock()
 
 
-def _build_globals() -> dict[str, Any]:
+def _build_globals(session: Session = SESSION) -> dict[str, Any]:
     """Pre-import what scripts almost always need.
 
     `board` is fetched leniently: a script that only wants pcbnew or file parsing
@@ -62,16 +70,17 @@ def _build_globals() -> dict[str, Any]:
     # fails on "'NoneType' object has no attribute" needs the real reason.
     error: Exception | None = None
     try:
-        env["kicad"] = SESSION.connect()
+        env["kicad"] = session.connect()
     except Exception as exc:  # noqa: BLE001 - script may not need a live connection
         env["kicad"] = None
         error = exc
 
-    try:
-        env["board"] = SESSION.board()
-    except Exception as exc:  # noqa: BLE001
-        env["board"] = None
-        error = error or exc
+    env["board"] = None
+    if env["kicad"] is not None:
+        try:
+            env["board"] = session.board()
+        except Exception as exc:  # noqa: BLE001
+            error = exc
 
     env["__connection_error__"] = error
     env["connection_error"] = None if error is None else str(error)
@@ -113,60 +122,120 @@ def _connection_report(exc: Exception) -> dict:
 
 
 def run_script(code: str, timeout: int = 30) -> dict:
-    """Execute `code`, returning captured output and any `result` value.
-
-    Runs on a worker thread so a runaway script cannot wedge the server. Python
-    cannot forcibly kill a thread, so on timeout we report and let it finish in
-    the background rather than pretending it was stopped.
-    """
-    env = _build_globals()
-    stdout = io.StringIO()
-    outcome: dict[str, Any] = {}
-
-    def target() -> None:
-        if not _SCRIPT_CAPTURE_LOCK.acquire(blocking=False):
-            outcome.update(ok=False, error="ScriptBusy",
-                           message="Another script is still running. Retry when it finishes.",
-                           remedy="If an earlier script timed out, it may never finish: restart the "
-                                  "MCP server (reconnect it in the client) to run scripts again.")
-            return
-        try:
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
-                exec(code, env)  # noqa: S102 - arbitrary execution is the point
-            outcome["ok"] = True
-        except Exception:  # noqa: BLE001 - tracebacks are the useful output here
-            outcome["ok"] = False
-            outcome["traceback"] = traceback.format_exc()
-        finally:
-            _SCRIPT_CAPTURE_LOCK.release()
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(timeout)
-
-    if worker.is_alive():
+    """Wait for the script worker and terminate it if the deadline expires."""
+    if timeout <= 0:
+        raise ToolInputError("The script timeout must be positive.")
+    if not _SCRIPT_LOCK.acquire(blocking=False):
         return {
             "ok": False,
-            "timed_out": True,
-            "timeout_seconds": timeout,
-            "stdout": stdout.getvalue()[-8000:],
-            "message": (
-                f"Script exceeded {timeout}s and is still running in the background; "
-                "Python cannot forcibly terminate it."
-            ),
-            "remedy": ("Raise the timeout, or make the script incremental. Until this script "
-                       "ends, other scripts are refused; if it never ends, restart the MCP server."),
+            "error": "ScriptBusy",
+            "message": "Another script is still running or being cleaned up.",
+            "remedy": "Retry when the other script call returns.",
         }
+    try:
+        return _run_worker(code, timeout)
+    finally:
+        # A second script needs to wait until the first worker's KiCad commit is closed.
+        _SCRIPT_LOCK.release()
 
-    if "error" in outcome:
-        return outcome
 
-    result: dict[str, Any] = {
-        "ok": outcome.get("ok", False),
-        "stdout": stdout.getvalue()[-16000:],
-    }
-    if "traceback" in outcome:
-        result["traceback"] = outcome["traceback"][-4000:]
+def _worker_python() -> tuple[str, dict[str, str] | None]:
+    if sys.platform == "win32" and os.path.normcase(sys.executable) != os.path.normcase(sys._base_executable):
+        # CPython's Windows venv launcher starts another process. As in
+        # multiprocessing's spawn code, launch the interpreter itself so
+        # the subprocess timeout terminates the actual worker.
+        return sys._base_executable, {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+    return sys.executable, None
+
+
+def _output_tail(path: Path, limit: int) -> str:
+    if not path.is_file():
+        return ""
+    with path.open("rb") as output:
+        # UTF-8 uses at most four bytes per character. Bound the read even if
+        # a program started by the script still has this file open.
+        end = output.seek(0, os.SEEK_END)
+        output.seek(max(0, end - 4 * limit))
+        return output.read(4 * limit).decode("utf-8", errors="replace")[-limit:]
+
+
+def _run_worker(code: str, timeout: int) -> dict:
+    client_name = f"kicad-mcp-script-{uuid4().hex}"
+    executable, env = _worker_python()
+    with tempfile.TemporaryDirectory(prefix="kicad-mcp-script-", ignore_cleanup_errors=True) as tmp:
+        folder = Path(tmp)
+        (folder / "script.py").write_text(code, encoding="utf-8")
+        result_file = folder / "result.json"
+        document = folder / "document.pb"
+        try:
+            with (folder / "stderr").open("wb") as stderr:
+                proc = subprocess.run(
+                    [executable, "-m", "kicad_mcp.sandbox", client_name, str(folder), str(timeout)],
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                    timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        except subprocess.TimeoutExpired:
+            result = {
+                "ok": False,
+                "timed_out": True,
+                "timeout_seconds": timeout,
+                "message": f"Stopped the script worker after {timeout}s.",
+                "remedy": "Raise the timeout or split the script into smaller steps.",
+            }
+        else:
+            if proc.returncode == 0 and result_file.is_file():
+                result = json.loads(result_file.read_text(encoding="utf-8"))
+            else:
+                result = {
+                    "ok": False,
+                    "message": f"The script worker exited without a result (exit code {proc.returncode}).",
+                    "stderr": _output_tail(folder / "stderr", 4000),
+                }
+        finally:
+            cleanup_error = _drop_interrupted_commit(client_name, document)
+        if cleanup_error:
+            result["cleanup_error"] = cleanup_error
+        result["stdout"] = _output_tail(folder / "stdout", 8000 if result.get("timed_out") else 16000)
+        return result
+
+
+def _drop_interrupted_commit(client_name: str, document: Path) -> str | None:
+    if not document.is_file():
+        return None
+
+    try:
+        from kipy import KiCad
+        from kipy.board import Commit
+        from kipy.proto.common.types.base_types_pb2 import KIID
+
+        from .pcb_live import end_commit
+
+        board = KiCad(client_name=client_name, timeout_ms=1000).get_board()
+        if board._doc.SerializeToString() != document.read_bytes():
+            return "The worker's PCB is no longer the active API document. Check KiCad before retrying."
+        # KiCad accepts Drop without an ID for this document and API client.
+        end_commit(board, Commit(KIID()), drop=True)
+    except Exception as exc:  # noqa: BLE001 - cleanup failures must not hide the worker result
+        if not any(message in str(exc) for message in ("does not has a commit in progress",
+                                                       "does not have a commit in progress")):
+            return f"Could not discard the worker's open KiCad commit: {exc}"
+    return None
+
+
+def _execute_script(code: str, session: Session = SESSION, document: Path | None = None,
+                    stdout: TextIO | None = None) -> dict:
+    env = _build_globals(session)
+    if document is not None and env["board"] is not None:
+        document.write_bytes(env["board"]._doc.SerializeToString())
+    stdout = stdout if stdout is not None else io.StringIO()
+    result: dict[str, Any] = {}
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
+            exec(code, env)  # noqa: S102 - arbitrary execution is the point
+        result["ok"] = True
+    except BaseException:  # the result should survive even a script calling sys.exit()
+        result["ok"] = False
+        result["traceback"] = traceback.format_exc()[-4000:]
         if env["__connection_error__"] is not None:
             result["live_connection"] = _connection_report(env["__connection_error__"])
     if "result" in env:
@@ -181,9 +250,7 @@ def run_script(code: str, timeout: int = 30) -> dict:
 
 
 def _pcbnew_health(env: dict[str, Any]) -> dict | None:
-    """Drop the script's names now, so any item it took off a board with Remove()
-    is collected here rather than poisoning a later, unrelated tool call, then
-    probe pcbnew. Once broken it stays broken for this process."""
+    """Collect the script's board items before checking whether SWIG was damaged."""
     from . import pcb_file
 
     pcbnew = env.get("pcbnew")
@@ -192,7 +259,23 @@ def _pcbnew_health(env: dict[str, Any]) -> dict | None:
     if pcbnew is None or not pcb_file.pcbnew_poisoned(pcbnew):
         return None
     pcb_file._CACHE.clear()
-    return {"message": "This script left pcbnew in this server process broken: board tools will "
-                       "fail with SwigPyObject errors until the server restarts. Cause: "
-                       "board.Remove(item) on an item that was then garbage-collected.",
-            "remedy": pcb_file.POISONED_REMEDY}
+    return {"message": "This script damaged pcbnew inside its worker process.",
+            "remedy": "Use board.Delete(item) rather than board.Remove(item), then retry."}
+
+
+if __name__ == "__main__":
+    faulthandler.enable()
+    name, directory, timeout = sys.argv[1:]
+    # Let the parent's deadline win normally. Keep a watchdog for an orphaned worker.
+    faulthandler.dump_traceback_later(float(timeout) + 1, exit=True)
+    folder = Path(directory)
+    # Persist output as it is written so it survives the worker being stopped.
+    with io.TextIOWrapper((folder / "stdout").open("wb", buffering=0),
+                          encoding="utf-8", errors="backslashreplace", newline="\n",
+                          write_through=True) as stdout:
+        response = _execute_script((folder / "script.py").read_text(encoding="utf-8"),
+                                   Session(client_name=name), folder / "document.pb", stdout=stdout)
+    (folder / "result.json").write_text(json.dumps(response), encoding="utf-8")
+    faulthandler.cancel_dump_traceback_later()
+    # Native wx threads can keep Python alive after plotting.
+    os._exit(0)

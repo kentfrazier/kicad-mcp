@@ -1,9 +1,8 @@
 """pcbnew plotting from run_kicad_script must not hang the server.
 
 Without a wx.App, PLOT_CONTROLLER.OpenPlotfile blocks forever on KiCad 10.0.8
-(main thread or worker alike) while holding the GIL, so run_script's timeout
-never fires and the whole MCP server stops answering. guard_pcbnew creates the
-process's wx.App before any script runs.
+(main thread or worker alike) while holding the GIL. guard_pcbnew creates the
+script worker's wx.App before any script runs.
 
 Each check runs in a child process: a regression hangs, and a hung pcbnew call
 cannot be interrupted in-process.
@@ -23,8 +22,6 @@ _CHILD = textwrap.dedent(
     r"""
     import os, sys
     from kicad_mcp import sandbox
-    sandbox.SESSION.connect = lambda: None
-    sandbox.SESSION.board = lambda: None
     out_dir = sys.argv[1]
     code = f'''
     import os

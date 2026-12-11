@@ -5,8 +5,8 @@ raw SwigPyObject for every later pcbnew call in the process ("swig/python
 detected a memory leak of type 'PCB_TRACK *', no destructor found"). That broke
 every board tool until the server restarted. The edits now use Delete(), the
 server detects the broken state (pcb_file.pcbnew_poisoned) and run_kicad_script
-reports it. Reproduced on a real routed board; the tests below are deterministic
-and run in-process, so they start no child processes or console windows.
+reports it from the worker. The board-edit tests use an isolated pcbnew fixture,
+and the script smoke test exercises the worker subprocess.
 """
 
 from __future__ import annotations
@@ -83,8 +83,8 @@ def test_board_edits_leave_pcbnew_usable(tmp_path, edit):
 
 def test_run_script_reports_broken_pcbnew(monkeypatch):
     monkeypatch.setattr(pcb_file, "pcbnew_poisoned", lambda module: True)
-    res = sandbox.run_script("x = 1")
-    assert "pcbnew_broken" in res and "Restart" in res["pcbnew_broken"]["remedy"]
+    res = sandbox._execute_script("x = 1")
+    assert "pcbnew_broken" in res and "board.Delete" in res["pcbnew_broken"]["remedy"]
 
 
 def test_run_script_with_delete_stays_clean(tmp_path):

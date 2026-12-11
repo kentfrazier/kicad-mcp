@@ -51,7 +51,7 @@ def test_a_script_calling_write_drc_report_gets_a_traceback_not_a_crash(monkeypa
     monkeypatch.setattr(sandbox.SESSION, "connect", lambda: None)
     monkeypatch.setattr(sandbox.SESSION, "board", lambda: None)
 
-    out = sandbox.run_script(
+    out = sandbox._execute_script(
         "import pcbnew\npcbnew.WriteDRCReport(pcbnew.BOARD(), 'x.rpt', pcbnew.EDA_UNITS_MM, False)"
     )
 
