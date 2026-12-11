@@ -79,6 +79,16 @@ def test_board_commit_pushes_one_undo_step(live):
     assert live.log == ["begin", ("push", "c1", "Move J1")]
 
 
+def test_a_board_lookup_can_recover_after_the_initial_connection_fails(offline, monkeypatch):
+    board = FakeBoard()
+    monkeypatch.setattr(sandbox.SESSION, "board", lambda: board)
+
+    out = sandbox._execute_script("with board_commit('Recovered'):\n    pass")
+
+    assert out["ok"] is True
+    assert board.log == ["begin", ("push", "c1", "Recovered")]
+
+
 def test_board_commit_drops_the_commit_when_the_script_raises(live):
     out = sandbox._execute_script("with board_commit('x'):\n    raise ValueError('bad')")
 

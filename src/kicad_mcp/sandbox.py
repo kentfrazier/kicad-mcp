@@ -4,6 +4,9 @@ This exists so the server has complete API coverage from day one. Curated tools
 cover the common paths; anything else is a script. It also means new curated
 tools can be justified by observed use rather than guessed at.
 
+A worker can be stopped at the deadline even when a native pcbnew call
+hangs with the worker's GIL held. The server stays available for later calls.
+
 Security posture, stated plainly: this is arbitrary local code execution with the
 user's privileges. That is the deliberate trade for full API access, not an
 oversight. Run the server only against KiCad instances and files you trust.
@@ -75,12 +78,11 @@ def _build_globals(session: Session = SESSION) -> dict[str, Any]:
         env["kicad"] = None
         error = exc
 
-    env["board"] = None
-    if env["kicad"] is not None:
-        try:
-            env["board"] = session.board()
-        except Exception as exc:  # noqa: BLE001
-            error = exc
+    try:
+        env["board"] = session.board()
+    except Exception as exc:  # noqa: BLE001
+        env["board"] = None
+        error = error or exc
 
     env["__connection_error__"] = error
     env["connection_error"] = None if error is None else str(error)
@@ -122,7 +124,7 @@ def _connection_report(exc: Exception) -> dict:
 
 
 def run_script(code: str, timeout: int = 30) -> dict:
-    """Wait for the script worker and terminate it if the deadline expires."""
+    """Start one worker, enforce its deadline, and finish cleanup before the next call."""
     if timeout <= 0:
         raise ToolInputError("The script timeout must be positive.")
     if not _SCRIPT_LOCK.acquire(blocking=False):
@@ -160,10 +162,14 @@ def _output_tail(path: Path, limit: int) -> str:
 
 
 def _run_worker(code: str, timeout: int) -> dict:
+    # KiCad associates commits with the client name. The server can reconnect
+    # with the worker's name to drop its commit after the process exits.
     client_name = f"kicad-mcp-script-{uuid4().hex}"
     executable, env = _worker_python()
     with tempfile.TemporaryDirectory(prefix="kicad-mcp-script-", ignore_cleanup_errors=True) as tmp:
         folder = Path(tmp)
+        # File-backed input and output keep the timeout independent of pipe
+        # writes at startup or a program inheriting an output pipe.
         (folder / "script.py").write_text(code, encoding="utf-8")
         result_file = folder / "result.json"
         document = folder / "document.pb"
@@ -192,6 +198,7 @@ def _run_worker(code: str, timeout: int) -> dict:
                     "stderr": _output_tail(folder / "stderr", 4000),
                 }
         finally:
+            # A script can leave a commit open even when it returns normally.
             cleanup_error = _drop_interrupted_commit(client_name, document)
         if cleanup_error:
             result["cleanup_error"] = cleanup_error
@@ -211,6 +218,7 @@ def _drop_interrupted_commit(client_name: str, document: Path) -> str | None:
         from .pcb_live import end_commit
 
         board = KiCad(client_name=client_name, timeout_ms=1000).get_board()
+        # The editor may have switched boards while the worker was running.
         if board._doc.SerializeToString() != document.read_bytes():
             return "The worker's PCB is no longer the active API document. Check KiCad before retrying."
         # KiCad accepts Drop without an ID for this document and API client.
@@ -224,6 +232,7 @@ def _drop_interrupted_commit(client_name: str, document: Path) -> str | None:
 
 def _execute_script(code: str, session: Session = SESSION, document: Path | None = None,
                     stdout: TextIO | None = None) -> dict:
+    """Execute in the calling process. The worker calls this after startup."""
     env = _build_globals(session)
     if document is not None and env["board"] is not None:
         document.write_bytes(env["board"]._doc.SerializeToString())

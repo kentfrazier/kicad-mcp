@@ -81,7 +81,8 @@ def test_board_edits_leave_pcbnew_usable(tmp_path, edit):
     assert pcb_file.pcbnew_poisoned(pcbnew) is False
 
 
-def test_run_script_reports_broken_pcbnew(monkeypatch):
+def test_worker_execution_reports_broken_pcbnew(monkeypatch):
+    # Keep the simulated binding failure in the same process as execution.
     monkeypatch.setattr(pcb_file, "pcbnew_poisoned", lambda module: True)
     res = sandbox._execute_script("x = 1")
     assert "pcbnew_broken" in res and "board.Delete" in res["pcbnew_broken"]["remedy"]
