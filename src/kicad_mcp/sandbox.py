@@ -26,7 +26,7 @@ import tempfile
 import threading
 import traceback
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 from uuid import uuid4
 
 from .errors import NotConnectedError, ToolInputError
@@ -230,17 +230,13 @@ def _drop_interrupted_commit(client_name: str, document: Path) -> str | None:
     return None
 
 
-def _execute_script(code: str, session: Session = SESSION, document: Path | None = None,
-                    stdout: TextIO | None = None) -> dict:
-    """Execute in the calling process. The worker calls this after startup."""
-    env = _build_globals(session)
-    if document is not None and env["board"] is not None:
-        document.write_bytes(env["board"]._doc.SerializeToString())
-    stdout = stdout if stdout is not None else io.StringIO()
+def _execute_script(code: str, env: dict[str, Any] | None = None) -> dict:
+    """Execute in the calling process using the worker's prepared globals."""
+    if env is None:
+        env = _build_globals()
     result: dict[str, Any] = {}
     try:
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
-            exec(code, env)  # noqa: S102 - arbitrary execution is the point
+        exec(code, env)  # noqa: S102 - arbitrary execution is the point
         result["ok"] = True
     except BaseException:  # the result should survive even a script calling sys.exit()
         result["ok"] = False
@@ -267,7 +263,6 @@ def _pcbnew_health(env: dict[str, Any]) -> dict | None:
     gc.collect()
     if pcbnew is None or not pcb_file.pcbnew_poisoned(pcbnew):
         return None
-    pcb_file._CACHE.clear()
     return {"message": "This script damaged pcbnew inside its worker process.",
             "remedy": "Use board.Delete(item) rather than board.Remove(item), then retry."}
 
@@ -278,12 +273,16 @@ if __name__ == "__main__":
     # Let the parent's deadline win normally. Keep a watchdog for an orphaned worker.
     faulthandler.dump_traceback_later(float(timeout) + 1, exit=True)
     folder = Path(directory)
+    code = (folder / "script.py").read_text(encoding="utf-8")
+    env = _build_globals(Session(client_name=name))
+    if env["board"] is not None:
+        (folder / "document.pb").write_bytes(env["board"]._doc.SerializeToString())
     # Persist output as it is written so it survives the worker being stopped.
     with io.TextIOWrapper((folder / "stdout").open("wb", buffering=0),
                           encoding="utf-8", errors="backslashreplace", newline="\n",
                           write_through=True) as stdout:
-        response = _execute_script((folder / "script.py").read_text(encoding="utf-8"),
-                                   Session(client_name=name), folder / "document.pb", stdout=stdout)
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
+            response = _execute_script(code, env)
     (folder / "result.json").write_text(json.dumps(response), encoding="utf-8")
     faulthandler.cancel_dump_traceback_later()
     # Native wx threads can keep Python alive after plotting.
